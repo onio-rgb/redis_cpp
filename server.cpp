@@ -9,7 +9,34 @@
 using namespace std;
 
 #define MAX_CONN 16
-#define max_size_msg 32 >> 20
+#define max_size_msg 32 << 20
+
+struct Buffer
+{
+    vector<uint8_t> arr;
+    uint8_t* buff_begin;
+    uint8_t* buff_end;
+    uint8_t* data_begin;
+    uint8_t* data_end;
+
+    size_t size() const
+    {
+        return data_end - data_begin;
+    }
+    uint8_t* data() const
+    {
+        return data_begin;
+    }
+    uint8_t* end() const
+    {
+        return data_end;
+    }
+    uint8_t* begin() const
+    {
+        return data_begin;
+    }
+
+};
 static void die(const char* msg)
 {
     fprintf(stderr, "[%d], [%s]\n", errno, msg);
@@ -24,8 +51,8 @@ struct Conn
     bool want_read = false;
     bool want_write = false;
     bool want_close = false;
-    vector<uint8_t> outgoing;
-    vector<uint8_t> incoming;
+    Buffer outgoing;
+    Buffer incoming;
 };
 static void fd_set_nb(int fd) {
     errno = 0;
@@ -64,24 +91,97 @@ static Conn *handle_accept(int fd) {
     conn->want_read = true;
     return conn;
 }
-static void buf_append(vector<uint8_t> &buf, const uint8_t *data, size_t len) {
-    buf.insert(buf.end(), data, data + len);
+static void buf_append(Buffer &buf, const uint8_t *data, size_t len) {
+    size_t data_len = buf.size();
+    size_t head_len = buf.data_begin - buf.buff_begin;
+    size_t tail_len = buf.buff_end - buf.data_end;
+    // Tail len insufficient
+    if(len > tail_len)
+    {
+        // But can accomodate by moving exisitng data to head
+        if(head_len + tail_len >= len)
+        {
+            if (data_len > 0) {
+                memmove(buf.buff_begin, buf.data_begin, data_len);
+            }
+            buf.data_begin = buf.buff_begin;
+            buf.data_end = buf.buff_begin + data_len;
+        }
+        // Need to reallocate if even head + tail space cant accomodate.
+        else
+        {
+            size_t current_cap = buf.buff_end - buf.buff_begin;
+            size_t new_cap = max(2*current_cap, current_cap + len + 512);
+
+            vector<uint8_t> new_arr(new_cap, 0);
+            memcpy(new_arr.data(), buf.data_begin, data_len);
+
+            buf.data_begin = new_arr.data();
+            buf.data_end = new_arr.data() + data_len;
+            buf.buff_begin = new_arr.data();
+            buf.buff_end = new_arr.data() + new_cap;
+
+            // O(1) instead of direct assign which is O(N) does deep copy.
+            buf.arr = move(new_arr);
+        }
+    }
+    memcpy(buf.data_end, data, len);
+    buf.data_end += len;
 }
-static void buf_consume(vector<uint8_t> &buf, int n)
+
+// // Append to back (Member function)
+//     void append(const uint8_t *input_data, size_t len) {
+//         size_t tail_space = buffer_end - data_end;
+//         size_t head_space = data_begin - buffer_begin;
+//         size_t data_len = size();
+
+//         if (tail_space < len) {
+//             if (head_space + tail_space >= len) {
+//                 if (data_len > 0) {
+//                     memmove(buffer_begin, data_begin, data_len);
+//                 }
+//                 data_begin = buffer_begin;
+//                 data_end = buffer_begin + data_len;
+//             } else {
+//                 size_t current_cap = buffer_end - buffer_begin;
+//                 size_t new_cap = std::max(current_cap * 2, data_len + len + 512);
+
+//                 std::vector<uint8_t> new_storage(new_cap);
+//                 uint8_t *new_begin = new_storage.data();
+
+//                 if (data_len > 0) {
+//                     memcpy(new_begin, data_begin, data_len);
+//                 }
+
+//                 storage = std::move(new_storage);
+//                 buffer_begin = storage.data();
+//                 buffer_end = storage.data() + storage.capacity();
+//                 data_begin = buffer_begin;
+//                 data_end = buffer_begin + data_len;
+//             }
+//         }
+
+//         memcpy(data_end, input_data, len);
+//         data_end += len;
+//     }
+// };
+static void buf_consume(Buffer &buf, size_t n)
 {
-    buf.erase(buf.begin(), buf.begin() + n);
+    assert(n <= buf.size());
+    buf.data_begin += n;
+    if (buf.data_begin == buf.data_end) {
+        buf.data_begin = buf.buff_begin;
+        buf.data_end = buf.buff_begin;
+    }
 }
 static bool try_one_request(struct Conn* conn)
 {
-    vector<uint8_t> msg = conn->incoming;
-    if(msg.size() < 4)
+    if(conn->incoming.size() < 4)
     {
-        fprintf(stdout, "msg length not enough to process \n");
         return false;
     }
     uint32_t len = 0;
-    memcpy(&len, msg.data(), 4);
-
+    memcpy(&len, conn->incoming.data(), 4);
     // Client might be sending malicious data. if len is too large, might cause bit overflow in next check leading to processing of invalid data.
     if(len > max_size_msg)
     {
@@ -89,13 +189,13 @@ static bool try_one_request(struct Conn* conn)
         conn->want_close = true;
         return false;  
     }
-    if(msg.size() < 4 + len)
+    if(conn->incoming.size() < 4 + len)
     {
-        fprintf(stdout, "Msg length not enough expected len [%d], current len [%zu]\n", len, (size_t)msg.size());
+        // fprintf(stdout, "Msg length not enough expected len [%d], current len [%zu]\n", len, (size_t)msg.size());
         return false;
     }
 
-    const uint8_t *request = &msg[4];
+    const uint8_t *request = conn->incoming.data() + 4;;
 
     // %.*s to dynamically print the string/msg of the len specificed in first 4 bytes. 
     // This is to avoid reading past the end of buffer since raw n/w data cant be expected to contain \n
@@ -162,7 +262,7 @@ static void handle_read(struct Conn* conn)
     }
 
     // store the incoming data in incoming buffer
-    conn->incoming.insert(conn->incoming.end(), buff, buff+rv);
+    buf_append(conn->incoming, buff, (size_t)rv);
 
     while (try_one_request(conn)) {}
 
