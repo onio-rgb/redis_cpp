@@ -10,6 +10,11 @@ using namespace std;
 
 #define MAX_CONN 16
 #define max_size_msg 32 << 20
+enum {
+    RES_OK = 0,
+    RES_ERR = 1,
+    RES_NX = 2,
+};
 
 struct Buffer
 {
@@ -37,6 +42,11 @@ struct Buffer
     }
 
 };
+struct Response
+{
+    uint8_t status = RES_OK;
+    vector<uint8_t> data;
+};
 static void die(const char* msg)
 {
     fprintf(stderr, "[%d], [%s]\n", errno, msg);
@@ -54,6 +64,10 @@ struct Conn
     Buffer outgoing;
     Buffer incoming;
 };
+
+
+unordered_map<string, string> kv;
+
 static void fd_set_nb(int fd) {
     errno = 0;
     int flags = fcntl(fd, F_GETFL, 0);
@@ -129,42 +143,6 @@ static void buf_append(Buffer &buf, const uint8_t *data, size_t len) {
     buf.data_end += len;
 }
 
-// // Append to back (Member function)
-//     void append(const uint8_t *input_data, size_t len) {
-//         size_t tail_space = buffer_end - data_end;
-//         size_t head_space = data_begin - buffer_begin;
-//         size_t data_len = size();
-
-//         if (tail_space < len) {
-//             if (head_space + tail_space >= len) {
-//                 if (data_len > 0) {
-//                     memmove(buffer_begin, data_begin, data_len);
-//                 }
-//                 data_begin = buffer_begin;
-//                 data_end = buffer_begin + data_len;
-//             } else {
-//                 size_t current_cap = buffer_end - buffer_begin;
-//                 size_t new_cap = std::max(current_cap * 2, data_len + len + 512);
-
-//                 std::vector<uint8_t> new_storage(new_cap);
-//                 uint8_t *new_begin = new_storage.data();
-
-//                 if (data_len > 0) {
-//                     memcpy(new_begin, data_begin, data_len);
-//                 }
-
-//                 storage = std::move(new_storage);
-//                 buffer_begin = storage.data();
-//                 buffer_end = storage.data() + storage.capacity();
-//                 data_begin = buffer_begin;
-//                 data_end = buffer_begin + data_len;
-//             }
-//         }
-
-//         memcpy(data_end, input_data, len);
-//         data_end += len;
-//     }
-// };
 static void buf_consume(Buffer &buf, size_t n)
 {
     assert(n <= buf.size());
@@ -173,6 +151,93 @@ static void buf_consume(Buffer &buf, size_t n)
         buf.data_begin = buf.buff_begin;
         buf.data_end = buf.buff_begin;
     }
+}
+static bool read_u32(uint8_t **msg, const uint8_t *end, uint32_t &out)
+{
+    if(*msg + 4 > end)
+    {
+        fprintf(stderr, "read_u32 fail");
+        return false;
+    }
+    memcpy(&out, *msg, 4);
+    *msg += 4;
+    return true;
+}
+static bool read_string(uint8_t **msg, const uint8_t *end, const size_t len, string &out)
+{
+    if(*msg + len > end)
+    {
+        fprintf(stderr, "read_string fail");
+        return false;
+    }
+    out.assign(*msg, *msg + len);
+    *msg += len;
+    return true;
+}
+/* Parse the input request of format nstr|len1|req1|len2|req2.....|lennstr|reqnstr|
+    and return the list of commands in vector<string> out*/
+static int parse_req(uint8_t *req, size_t size, vector<string> &out)
+{
+    const uint8_t* end = req + size;
+    uint32_t nstr = 0;
+    if(!read_u32(&req, end, nstr))
+    {
+        fprintf(stderr, "Not able to read nstr");
+        return -1;
+    }
+    if(nstr > max_size_msg)
+    {
+        return -1;
+    }
+    while(out.size() < (size_t)nstr)
+    {
+        uint32_t len = 0;
+        if(!read_u32(&req, end, len))
+        {
+            return -1;
+        }
+        out.push_back(string());
+        if(!read_string(&req, end, len, out.back()))
+        {
+            return -1;
+        }
+    }
+    return 0;
+}
+static void process_request(vector<string> &cmds, Response &out)
+{
+    size_t ncmd = cmds.size();
+    if(ncmd == 2 && cmds[0] == "get")
+    {
+        auto it = kv.find(cmds[1]);
+        if(it == kv.end())
+        {
+            out.status = RES_NX;
+            return;
+        }
+        const string &val = it->second;
+        out.data.assign(val.begin(), val.end());
+    }
+    else if(ncmd == 3 && cmds[0] == "set")
+    {
+        kv[cmds[1]].swap(cmds[2]);
+    }
+    else if (ncmd == 2 && cmds[0] == "del") 
+    {
+        kv.erase(cmds[1]);
+    } 
+    else 
+    {
+        out.status = RES_ERR;
+    }
+}
+static void serialize_rsp(const Response &rsp, Buffer &out)
+{
+    uint32_t resp_len = 4 + (uint32_t)rsp.data.size();
+    uint32_t status = rsp.status;   // promote uint8_t -> 4-byte wire field
+    buf_append(out, (const uint8_t *)&resp_len, 4);
+    buf_append(out, (const uint8_t *)&status, 4);
+    buf_append(out, rsp.data.data(), rsp.data.size());
 }
 static bool try_one_request(struct Conn* conn)
 {
@@ -195,15 +260,17 @@ static bool try_one_request(struct Conn* conn)
         return false;
     }
 
-    const uint8_t *request = conn->incoming.data() + 4;;
+    uint8_t *request = conn->incoming.data() + 4;;
 
-    // %.*s to dynamically print the string/msg of the len specificed in first 4 bytes. 
-    // This is to avoid reading past the end of buffer since raw n/w data cant be expected to contain \n
-    printf("client says: len:%d data:%.*s\n",len, len < 100 ? len : 100, request);
+    vector<string> cmds;
+    if(parse_req(request, len, cmds)){
+        conn->want_close = true;
+        return false;   // error
+    }
 
-    // Echo the same msg. Write to outgoing queue.
-    buf_append(conn->outgoing, (const uint8_t *)&len, 4);
-    buf_append(conn->outgoing, request, len);
+    Response rsp;
+    process_request(cmds, rsp);
+    serialize_rsp(rsp, conn->outgoing);
 
     // Remove last message from incoming queue
     buf_consume(conn->incoming, 4 + len);
