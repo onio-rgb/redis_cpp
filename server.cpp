@@ -6,16 +6,37 @@
 #include <sys/socket.h>
 #include <netinet/ip.h>
 #include <assert.h>
+#include "hashtable.h"
 using namespace std;
 
 #define MAX_CONN 16
 #define max_size_msg 32 << 20
+
+enum {
+    TAG_NIL = 0,    // nil
+    TAG_ERR = 1,    // error code + msg
+    TAG_STR = 2,    // string
+    TAG_INT = 3,    // int64
+    TAG_DBL = 4,    // double
+    TAG_ARR = 5,    // array
+};
+
 enum {
     RES_OK = 0,
     RES_ERR = 1,
     RES_NX = 2,
 };
 
+static struct {
+    HMap db;
+} kv;
+
+struct Entry
+{
+    HNode node;
+    string key;
+    string val;
+};
 struct Buffer
 {
     vector<uint8_t> arr;
@@ -65,8 +86,20 @@ struct Conn
     Buffer incoming;
 };
 
+static bool entry_eq(HNode *lhs, HNode *rhs) {
+    struct Entry *le = container_of(lhs, struct Entry, node);
+    struct Entry *re = container_of(rhs, struct Entry, node);
+    return le->key == re->key;
+}
 
-unordered_map<string, string> kv;
+static uint64_t str_hash(const uint8_t *data, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;      // FNV offset basis
+    for (size_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 0x100000001b3ULL;               // FNV prime
+    }
+    return h;
+}
 
 static void fd_set_nb(int fd) {
     errno = 0;
@@ -105,7 +138,7 @@ static Conn *handle_accept(int fd) {
     conn->want_read = true;
     return conn;
 }
-static void buf_append(Buffer &buf, const uint8_t *data, size_t len) {
+static void buff_append(Buffer &buf, const uint8_t *data, size_t len) {
     size_t data_len = buf.size();
     size_t head_len = buf.data_begin - buf.buff_begin;
     size_t tail_len = buf.buff_end - buf.data_end;
@@ -143,6 +176,14 @@ static void buf_append(Buffer &buf, const uint8_t *data, size_t len) {
     buf.data_end += len;
 }
 
+static void buff_append_u8(Buffer &buf, const uint8_t data) {
+    buff_append(buf, &data, sizeof(data));
+}
+
+static void buff_append_u32(Buffer &buf, const uint32_t data) {
+    buff_append(buf, (const uint8_t*)&data, sizeof(data)); 
+}
+
 static void buf_consume(Buffer &buf, size_t n)
 {
     assert(n <= buf.size());
@@ -174,6 +215,7 @@ static bool read_string(uint8_t **msg, const uint8_t *end, const size_t len, str
     *msg += len;
     return true;
 }
+
 /* Parse the input request of format nstr|len1|req1|len2|req2.....|lennstr|reqnstr|
     and return the list of commands in vector<string> out*/
 static int parse_req(uint8_t *req, size_t size, vector<string> &out)
@@ -204,41 +246,92 @@ static int parse_req(uint8_t *req, size_t size, vector<string> &out)
     }
     return 0;
 }
-static void process_request(vector<string> &cmds, Response &out)
+static void out_err(Buffer &buff, uint8_t err_code, const uint8_t *str, const size_t len)
+{
+    buff_append_u8(buff, TAG_ERR);
+    buff_append_u8(buff, err_code);
+    buff_append(buff, str, len);
+}
+static void out_str(Buffer &buff, const uint8_t *str, const size_t len)
+{
+    buff_append_u8(buff, TAG_STR);
+    buff_append_u32(buff, (const uint32_t)len);
+    buff_append(buff, str, len);
+}
+static void do_get(const string &key, Buffer &out)
+{
+    Entry query;    // lookup key only: stack is enough
+    query.key = key;
+    query.node.hcode = str_hash((const uint8_t *)key.data(), key.size());
+    HNode *res = hm_lookup(&kv.db, &query.node, entry_eq);
+    if(res == NULL)
+    {
+        string err_msg = "Not found";
+        out_err(out, RES_NX, (const uint8_t*)err_msg.data(), err_msg.size());
+        return;
+    }
+    const string &val = container_of(res, Entry, node)->val;
+    assert(val.size() <= max_size_msg);
+    out_str(out, (const uint8_t *)val.data(), val.size());
+}
+static void do_set(const string &key, const string &val)
+{
+    Entry query;
+    query.key = key;
+    query.node.hcode = str_hash((const uint8_t *)key.data(), key.size());
+    HNode *res = hm_lookup(&kv.db, &query.node, entry_eq);
+    if(res == NULL)
+    {
+        Entry *ent = new Entry;     // stored in the table: must outlive this function
+        ent->key = key;
+        ent->val = val;
+        ent->node.hcode = query.node.hcode;
+        hm_insert(&kv.db, &ent->node);
+    }
+    else
+    {
+        container_of(res, Entry, node)->val = val;
+    }
+}
+static void do_del(const string &key)
+{
+    Entry query;
+    query.key = key;
+    query.node.hcode = str_hash((const uint8_t *)key.data(), key.size());
+    HNode *res = hm_delete(&kv.db, &query.node, entry_eq);
+    if (res) {
+        delete container_of(res, Entry, node);
+    }
+}
+static void process_request(vector<string> &cmds, Buffer &out)
 {
     size_t ncmd = cmds.size();
     if(ncmd == 2 && cmds[0] == "get")
     {
-        auto it = kv.find(cmds[1]);
-        if(it == kv.end())
-        {
-            out.status = RES_NX;
-            return;
-        }
-        const string &val = it->second;
-        out.data.assign(val.begin(), val.end());
+        do_get(cmds[1], out);
     }
     else if(ncmd == 3 && cmds[0] == "set")
     {
-        kv[cmds[1]].swap(cmds[2]);
+        do_set(cmds[1], cmds[2]);
     }
     else if (ncmd == 2 && cmds[0] == "del") 
     {
-        kv.erase(cmds[1]);
+        do_del(cmds[1]);
     } 
     else 
     {
-        out.status = RES_ERR;
+        string err_msg = "Invalid cmd type";
+        out_err(out, RES_ERR, (const uint8_t*)err_msg.data(), err_msg.size());
     }
 }
-static void serialize_rsp(const Response &rsp, Buffer &out)
-{
-    uint32_t resp_len = 4 + (uint32_t)rsp.data.size();
-    uint32_t status = rsp.status;   // promote uint8_t -> 4-byte wire field
-    buf_append(out, (const uint8_t *)&resp_len, 4);
-    buf_append(out, (const uint8_t *)&status, 4);
-    buf_append(out, rsp.data.data(), rsp.data.size());
-}
+// static void serialize_rsp(const Response &rsp, Buffer &out)
+// {
+//     uint32_t resp_len = 4 + (uint32_t)rsp.data.size();
+//     uint32_t status = rsp.status;   // promote uint8_t -> 4-byte wire field
+//     buff_append(out, (const uint8_t *)&resp_len, 4);
+//     buff_append(out, (const uint8_t *)&status, 4);
+//     buff_append(out, rsp.data.data(), rsp.data.size());
+// }
 static bool try_one_request(struct Conn* conn)
 {
     if(conn->incoming.size() < 4)
@@ -268,9 +361,8 @@ static bool try_one_request(struct Conn* conn)
         return false;   // error
     }
 
-    Response rsp;
-    process_request(cmds, rsp);
-    serialize_rsp(rsp, conn->outgoing);
+    process_request(cmds, conn->outgoing);
+    // serialize_rsp(rsp, conn->outgoing);
 
     // Remove last message from incoming queue
     buf_consume(conn->incoming, 4 + len);
@@ -329,7 +421,7 @@ static void handle_read(struct Conn* conn)
     }
 
     // store the incoming data in incoming buffer
-    buf_append(conn->incoming, buff, (size_t)rv);
+    buff_append(conn->incoming, buff, (size_t)rv);
 
     while (try_one_request(conn)) {}
 

@@ -3,6 +3,10 @@
 #include <cstddef>   // size_t, NULL
 #include <cstdint>   // uint64_t
 
+// get a pointer to the enclosing struct from a pointer to one of its members
+#define container_of(ptr, T, member) \
+    ((T *)((char *)(ptr) - offsetof(T, member)))
+
 // hashtable node, should be embedded into the payload
 struct HNode {
     HNode *next = NULL;
