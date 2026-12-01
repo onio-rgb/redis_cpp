@@ -6,8 +6,10 @@
 #include <sys/socket.h>
 #include <netinet/ip.h>
 #include <assert.h>
+#include <time.h>
 #include "hashtable.h"
 #include "zset.h"
+#include "list.h"
 using namespace std;
 
 #define MAX_CONN 16
@@ -123,7 +125,30 @@ struct Conn
     bool want_close = false;
     Buffer outgoing;
     Buffer incoming;
+    // For idle timeout
+    uint64_t last_active_ms = 0;
+    DList idle_node;
 };
+
+// Conn for every client. Index is the fd
+static vector<struct Conn*> fd2Conn;
+
+/* All conns sorted by last activity. Timeout is same for every conn so the conn with the latest
+    activity always has the farthest deadline. On accept and on every poll event the conn is detached
+    from its old position and pushed to the back (insert before head). List stays sorted without any comparison.
+    Front (idle_list.next) is the least recently active conn and expires first, back (idle_list.prev) is the most recent.
+    So only the front needs to be checked for poll timeout and for closing idle conns*/
+static DList idle_list;
+
+const uint64_t k_idle_timeout_ms = 5 * 1000;
+
+// Monotonic clock since wall clock can jump (NTP, manual change) and mess up the timeouts
+static uint64_t get_monotonic_msec()
+{
+    struct timespec tv = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &tv);
+    return uint64_t(tv.tv_sec) * 1000 + tv.tv_nsec / 1000 / 1000;
+}
 
 static bool entry_eq(HNode *lhs, HNode *rhs) {
     struct Entry *le = container_of(lhs, struct Entry, node);
@@ -175,6 +200,9 @@ static Conn *handle_accept(int fd) {
     Conn *conn = new Conn();
     conn->fd = connfd;
     conn->want_read = true;
+    // Start idle timer for the new conn
+    conn->last_active_ms = get_monotonic_msec();
+    dlist_insert_before(&idle_list, &conn->idle_node);
     return conn;
 }
 
@@ -747,6 +775,41 @@ static void handle_read(struct Conn* conn)
         return handle_write(conn);
     }
 }
+static void conn_destroy(struct Conn* conn)
+{
+    (void)close(conn->fd);
+    fd2Conn[conn->fd] = nullptr;
+    dlist_detach(&conn->idle_node);
+    delete conn;
+}
+// Time left in ms till the front conn expires. Used as poll timeout. -1 if no conns so poll waits forever
+static int32_t next_timer_ms()
+{
+    if (dlist_empty(&idle_list)) {
+        return -1;
+    }
+    uint64_t now_ms = get_monotonic_msec();
+    struct Conn* conn = container_of(idle_list.next, Conn, idle_node);
+    uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
+    if (next_ms <= now_ms) {
+        return 0;   // Already expired. poll returns immediately
+    }
+    return (int32_t)(next_ms - now_ms);
+}
+// Close all conns idle for more than k_idle_timeout_ms
+static void process_timers()
+{
+    uint64_t now_ms = get_monotonic_msec();
+    while (!dlist_empty(&idle_list)) {
+        struct Conn* conn = container_of(idle_list.next, Conn, idle_node);
+        uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
+        if (next_ms > now_ms) {
+            break;  // Not expired. Nothing more to close
+        }
+        fprintf(stderr, "removing idle connection: %d\n", conn->fd);
+        conn_destroy(conn);
+    }
+}
 int main()
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -770,8 +833,8 @@ int main()
 
     rv = listen(fd, SOMAXCONN);
 
-    
-    vector<struct Conn*> fd2Conn;
+    dlist_init(&idle_list);    // Empty list, head points to itself. Must be done before first accept
+
     vector<struct pollfd> poll_args;
     while(true)
     {
@@ -789,7 +852,8 @@ int main()
                 tpoll.events |= POLLOUT;
             poll_args.push_back(tpoll);
         }
-        int rv = poll(poll_args.data(), (nfds_t)poll_args.size(), -1);
+        int32_t timeout_ms = next_timer_ms();
+        int rv = poll(poll_args.data(), (nfds_t)poll_args.size(), timeout_ms);
         if (rv < 0 && errno == EINTR) {
             continue;   // No need to abort. Process interrupted via kernel
         }
@@ -816,6 +880,12 @@ int main()
                 continue;
             }
             struct Conn* conn = fd2Conn[poll_args[i].fd];
+
+            // Got activity on this conn. Reset its idle timer
+            conn->last_active_ms = get_monotonic_msec();
+            dlist_detach(&conn->idle_node);
+            dlist_insert_before(&idle_list, &conn->idle_node);
+
             if(poll_args[i].revents & POLLIN)
             {
                 assert(conn->want_read);
@@ -828,11 +898,11 @@ int main()
             }
             if((poll_args[i].revents & POLLERR) || conn->want_close)
             {
-                close(conn->fd);
-                fd2Conn[conn->fd] = nullptr;
-                delete conn;
+                conn_destroy(conn);
             }
         }
+        // Close conns idle for too long. Done after IO so conns with activity just now are not closed
+        process_timers();
     }
     return 0;
 }

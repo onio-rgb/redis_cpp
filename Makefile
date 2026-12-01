@@ -3,7 +3,7 @@ CXXFLAGS := -Wall -Werror -g -Og
 
 all: $(EXEC_FILES)
 
-server: server.cpp hashtable.cpp hashtable.h avl.cpp avl.h zset.cpp zset.h
+server: server.cpp hashtable.cpp hashtable.h avl.cpp avl.h zset.cpp zset.h list.h
 	g++ $(CXXFLAGS) server.cpp hashtable.cpp avl.cpp zset.cpp -o $@
 
 client: client.cpp
