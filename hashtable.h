@@ -31,3 +31,15 @@ struct HMap {
 HNode *hm_lookup(HMap *hmap, HNode *key, bool (*eq)(HNode *, HNode *));
 void   hm_insert(HMap *hmap, HNode *node);
 HNode *hm_delete(HMap *hmap, HNode *key, bool (*eq)(HNode *, HNode *));
+void hm_for_each(HMap *hmap, bool (*cb)(HNode* node, void* arg), void *arg);
+size_t hm_size(HMap *hmap);
+void hm_clear(HMap *hmap);
+
+inline uint64_t str_hash(const uint8_t *data, size_t len) {
+    uint64_t h = 0xcbf29ce484222325ULL;      // FNV offset basis
+    for (size_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= 0x100000001b3ULL;               // FNV prime
+    }
+    return h;
+}

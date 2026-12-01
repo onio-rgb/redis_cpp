@@ -7,6 +7,7 @@
 #include <netinet/ip.h>
 #include <assert.h>
 #include "hashtable.h"
+#include "zset.h"
 using namespace std;
 
 #define MAX_CONN 16
@@ -19,6 +20,7 @@ enum {
     TAG_INT = 3,    // int64
     TAG_DBL = 4,    // double
     TAG_ARR = 5,    // array
+    TAG_OK = 6,     // success, no payload
 };
 
 enum {
@@ -26,6 +28,14 @@ enum {
     RES_ERR = 1,
     RES_NX = 2,
     RES_TOO_BIG = 3,
+    RES_BAD_TYP = 4,
+    RES_BAD_ARG = 5,
+};
+
+enum {
+    T_INIT = 0,
+    T_STR = 1,
+    T_ZSET = 2,
 };
 
 static struct {
@@ -36,7 +46,35 @@ struct Entry
 {
     HNode node;
     string key;
-    string val;
+    const uint32_t type = T_INIT;
+    union {
+        string val;
+        ZSet zset;
+    };
+
+    explicit Entry(uint32_t t = T_INIT) : type(t)
+    {
+        if(type == T_STR)
+        {
+            new (&val) string();
+        }
+        else if(type == T_ZSET)
+        {
+            new (&zset) ZSet();
+        }
+    }
+    ~Entry()
+    {
+        if(type == T_STR)
+        {
+            val.~string();
+        }
+        else if(type == T_ZSET)
+        {
+            zset_clear(&zset);
+            zset.~ZSet();
+        }
+    }
 };
 struct Buffer
 {
@@ -93,13 +131,13 @@ static bool entry_eq(HNode *lhs, HNode *rhs) {
     return le->key == re->key;
 }
 
-static uint64_t str_hash(const uint8_t *data, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL;      // FNV offset basis
-    for (size_t i = 0; i < len; i++) {
-        h ^= data[i];
-        h *= 0x100000001b3ULL;               // FNV prime
-    }
-    return h;
+static Entry *entry_new(uint32_t type) {
+    // TODO
+    return NULL;
+}
+
+static void entry_del(Entry *ent) {
+    // TODO
 }
 
 static void fd_set_nb(int fd) {
@@ -192,6 +230,10 @@ static void buff_append_u32(Buffer &buf, const uint32_t data) {
     buff_append(buf, (const uint8_t*)&data, sizeof(data)); 
 }
 
+static void buff_append_i64(Buffer &buf, const int64_t data) {
+    buff_append(buf, (const uint8_t*)&data, sizeof(data));
+}
+
 static void buf_consume(Buffer &buf, size_t n)
 {
     assert(n <= buf.size());
@@ -254,17 +296,56 @@ static int parse_req(uint8_t *req, size_t size, vector<string> &out)
     }
     return 0;
 }
-static void out_err(Buffer &buff, uint8_t err_code, const uint8_t *str, const size_t len)
+static string err_msg;
+
+static void out_err(Buffer &buff, uint8_t err_code)
 {
+    // TAG_ERR | code(u8) | len(u32) | msg
     buff_append_u8(buff, TAG_ERR);
     buff_append_u8(buff, err_code);
-    buff_append(buff, str, len);
+    buff_append_u32(buff, (uint32_t)err_msg.size());
+    buff_append(buff, (const uint8_t *)err_msg.data(), err_msg.size());
 }
 static void out_str(Buffer &buff, const uint8_t *str, const size_t len)
 {
     buff_append_u8(buff, TAG_STR);
     buff_append_u32(buff, (const uint32_t)len);
     buff_append(buff, str, len);
+}
+static void out_arr(Buffer &buff, const uint32_t len)
+{
+    buff_append_u8(buff, TAG_ARR);
+    buff_append_u32(buff, len);
+}
+static void out_int(Buffer &buff, const int64_t val)
+{
+    buff_append_u8(buff, TAG_INT);
+    buff_append_i64(buff, val);
+}
+static void out_ok(Buffer &buff)
+{
+    buff_append_u8(buff, TAG_OK);
+}
+static void out_nil(Buffer &buff)
+{
+    buff_append_u8(buff, TAG_NIL);
+}
+static void out_dbl(Buffer &buff, double val)
+{
+    buff_append_u8(buff, TAG_DBL);
+    buff_append(buff, (const uint8_t *)&val, sizeof(val));
+}
+static size_t out_begin_arr(Buffer &buff)
+{
+    buff_append_u8(buff, TAG_ARR);
+    size_t pos = buff.size();
+    buff_append_u32(buff, 0);
+    return pos;
+}
+static void out_end_arr(Buffer &buff, size_t pos, uint32_t n)
+{
+    assert(buff.data()[pos - 1] == TAG_ARR);
+    memcpy(buff.data() + pos, &n, 4);
 }
 static void do_get(const string &key, Buffer &out)
 {
@@ -274,15 +355,23 @@ static void do_get(const string &key, Buffer &out)
     HNode *res = hm_lookup(&kv.db, &query.node, entry_eq);
     if(res == NULL)
     {
-        string err_msg = "Not found";
-        out_err(out, RES_NX, (const uint8_t*)err_msg.data(), err_msg.size());
+        err_msg = "Not found";
+        out_err(out, RES_NX);
         return;
     }
-    const string &val = container_of(res, Entry, node)->val;
+    Entry *ent = container_of(res, Entry, node);
+    if(ent->type != T_STR)
+    {
+        // only a T_STR entry has `val` constructed in its union
+        err_msg = "expect string";
+        out_err(out, RES_BAD_TYP);
+        return;
+    }
+    const string &val = ent->val;
     assert(val.size() <= max_size_msg);
     out_str(out, (const uint8_t *)val.data(), val.size());
 }
-static void do_set(const string &key, const string &val)
+static void do_set(const string &key, const string &val, Buffer &out)
 {
     Entry query;
     query.key = key;
@@ -290,7 +379,7 @@ static void do_set(const string &key, const string &val)
     HNode *res = hm_lookup(&kv.db, &query.node, entry_eq);
     if(res == NULL)
     {
-        Entry *ent = new Entry;
+        Entry *ent = new Entry(T_STR);
         ent->key = key;
         ent->val = val;
         ent->node.hcode = query.node.hcode;
@@ -298,18 +387,205 @@ static void do_set(const string &key, const string &val)
     }
     else
     {
-        container_of(res, Entry, node)->val = val;
+        Entry *ent = container_of(res, Entry, node);
+        if(ent->type != T_STR)
+        {
+            // writing `val` would overwrite the zset living in the same union
+            err_msg = "expect string";
+            out_err(out, RES_BAD_TYP);
+            return;
+        }
+        ent->val = val;
     }
+    out_ok(out);
 }
-static void do_del(const string &key)
+static void do_del(const string &key, Buffer &out)
 {
     Entry query;
     query.key = key;
     query.node.hcode = str_hash((const uint8_t *)key.data(), key.size());
     HNode *res = hm_delete(&kv.db, &query.node, entry_eq);
+    out_int(out, res ? 1 : 0);  // number of keys removed
     if (res) {
         delete container_of(res, Entry, node);
     }
+}
+static bool fetch_keys(HNode* hnode, void *arg)
+{
+    string &key = container_of(hnode, Entry, node)->key;
+    out_str(*(Buffer *)arg, (const uint8_t *)key.data(), key.size());
+    return true;
+} 
+static void do_keys(Buffer &out)
+{
+    out_arr(out, hm_size(&kv.db));
+    hm_for_each(&kv.db, fetch_keys, (void *)&out);
+}
+static bool str2dbl(const string &s, double &out)
+{
+    char *endp = NULL;
+    out = strtod(s.c_str(), &endp);
+    return !s.empty() && endp == s.c_str() + s.size() && !isnan(out);
+}
+static bool str2int(const string &s, int64_t &out)
+{
+    char *endp = NULL;
+    errno = 0;
+    out = strtoll(s.c_str(), &endp, 10);
+    return !s.empty() && endp == s.c_str() + s.size() && errno == 0;
+}
+static ZSet k_empty_zset;
+
+static ZSet *expect_zset(const string &key)
+{
+    Entry query;
+    query.key = key;
+    query.node.hcode = str_hash((const uint8_t *)key.data(), key.size());
+    HNode *found = hm_lookup(&kv.db, &query.node, entry_eq);
+    if(!found)
+    {
+        return &k_empty_zset;
+    }
+    Entry *ent = container_of(found, Entry, node);
+    return ent->type == T_ZSET ? &ent->zset : NULL;
+}
+static void do_zadd(vector<string> &cmd, Buffer &out)
+{
+    double score = 0;
+    if(!str2dbl(cmd[2], score))
+    {
+        err_msg = "expect float";
+        out_err(out, RES_BAD_ARG);
+        return;
+    }
+
+    Entry query;
+    query.key = cmd[1];
+    query.node.hcode = str_hash((const uint8_t *)query.key.data(), query.key.size());
+    HNode *found = hm_lookup(&kv.db, &query.node, entry_eq);
+
+    Entry *ent = NULL;
+    if(!found)
+    {
+        ent = new Entry(T_ZSET);
+        ent->key = query.key;
+        ent->node.hcode = query.node.hcode;
+        hm_insert(&kv.db, &ent->node);
+    }
+    else
+    {
+        ent = container_of(found, Entry, node);
+        if(ent->type != T_ZSET)
+        {
+            err_msg = "expect zset";
+            out_err(out, RES_BAD_TYP);
+            return;
+        }
+    }
+
+    const string &name = cmd[3];
+    bool added = zset_insert(&ent->zset, name.data(), name.size(), score);
+    out_int(out, added ? 1 : 0);
+}
+static void do_zrem(vector<string> &cmd, Buffer &out)
+{
+    const string &name = cmd[2];
+    ZSet *zset = expect_zset(cmd[1]);
+    if(!zset)
+    {
+        err_msg = "expect zset";
+        out_err(out, RES_BAD_TYP);
+        return;
+    }
+    if(zset == &k_empty_zset)
+    {
+        // key not found: nothing to remove
+        out_int(out, 0);
+        return;
+    }
+    ZNode *znode = zset_lookup(zset, name.data(), name.size());
+    if(!znode)
+    {
+        out_int(out, 0);
+        return;
+    }
+    zset_delete(zset, znode);
+    out_int(out, 1);
+}
+static void do_zscore(vector<string> &cmd, Buffer &out)
+{
+    const string &name = cmd[2];
+    ZSet *zset = expect_zset(cmd[1]);
+    if(!zset)
+    {
+        err_msg = "expect zset";
+        out_err(out, RES_BAD_TYP);
+        return;
+    }
+    if(zset == &k_empty_zset)
+    {
+        // key not found: no score
+        out_nil(out);
+        return;
+    }
+    ZNode *znode = zset_lookup(zset, name.data(), name.size());
+    if(!znode)
+    {
+        out_nil(out);
+        return;
+    }
+    out_dbl(out, znode->score);
+}
+static void do_zquery(vector<string> &cmd, Buffer &out)
+{
+    double score = 0;
+    if(!str2dbl(cmd[2], score))
+    {
+        err_msg = "expect float";
+        out_err(out, RES_BAD_ARG);
+        return;
+    }
+    const string &name = cmd[3];
+    int64_t offset = 0;
+    int64_t limit = 0;
+    if(!str2int(cmd[4], offset) || !str2int(cmd[5], limit))
+    {
+        err_msg = "expect int";
+        out_err(out, RES_BAD_ARG);
+        return;
+    }
+
+    ZSet *zset = expect_zset(cmd[1]);
+    if(!zset)
+    {
+        err_msg = "expect zset";
+        out_err(out, RES_BAD_TYP);
+        return;
+    }
+    if(zset == &k_empty_zset)
+    {
+        // key not found: empty result
+        out_arr(out, 0);
+        return;
+    }
+    if(limit <= 0)
+    {
+        out_arr(out, 0);
+        return;
+    }
+
+    ZNode *znode = zset_seekge(zset, score, name.data(), name.size());
+    znode = znode_offset(znode, offset);
+    size_t ctx = out_begin_arr(out);
+    int64_t n = 0;
+    while(znode && n < limit)
+    {
+        out_str(out, (const uint8_t *)znode->name, znode->len);
+        out_dbl(out, znode->score);
+        znode = znode_offset(znode, +1);
+        n += 2;
+    }
+    out_end_arr(out, ctx, (uint32_t)n);
 }
 static void process_request(vector<string> &cmds, Buffer &out)
 {
@@ -320,16 +596,36 @@ static void process_request(vector<string> &cmds, Buffer &out)
     }
     else if(ncmd == 3 && cmds[0] == "set")
     {
-        do_set(cmds[1], cmds[2]);
+        do_set(cmds[1], cmds[2], out);
     }
     else if (ncmd == 2 && cmds[0] == "del") 
     {
-        do_del(cmds[1]);
-    } 
+        do_del(cmds[1], out);
+    }
+    else if(ncmd == 1 && cmds[0] == "keys")
+    {
+        do_keys(out);
+    }
+    else if(ncmd == 4 && cmds[0] == "zadd")
+    {
+        do_zadd(cmds, out);
+    }
+    else if(ncmd == 3 && cmds[0] == "zrem")
+    {
+        do_zrem(cmds, out);
+    }
+    else if(ncmd == 3 && cmds[0] == "zscore")
+    {
+        do_zscore(cmds, out);
+    }
+    else if(ncmd == 6 && cmds[0] == "zquery")
+    {
+        do_zquery(cmds, out);
+    }
     else 
     {
-        string err_msg = "Invalid cmd type";
-        out_err(out, RES_ERR, (const uint8_t*)err_msg.data(), err_msg.size());
+        err_msg = "Invalid cmd type";
+        out_err(out, RES_ERR);
     }
 }
 static void reserve_header(Buffer &buff, size_t &init_len)
@@ -345,8 +641,8 @@ static void fill_header(Buffer &buff, size_t init_len)
     if (msg_size > max_size_msg)
     {
         buff_truncate(buff, init_len + 4);
-        string err_msg = "Response too big";
-        out_err(buff, RES_TOO_BIG, (const uint8_t *)err_msg.data(), err_msg.size());
+        err_msg = "Response too big";
+        out_err(buff, RES_TOO_BIG);
         msg_size = buff.size() - init_len - 4;
     }
     memcpy(header_begin, (uint32_t *)&msg_size, 4);
@@ -417,7 +713,7 @@ static void handle_write(struct Conn* conn)
 static void handle_read(struct Conn* conn)
 {
     uint8_t buff[64*1024];
-    size_t rv = read(conn->fd, buff, sizeof(buff));
+    ssize_t rv = read(conn->fd, buff, sizeof(buff));
     if(rv < 0 && errno == EAGAIN)
     {
         fprintf(stderr, "Read not ready for client fd [%d]\n", conn->fd);
