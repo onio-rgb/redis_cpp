@@ -10,6 +10,7 @@
 #include "hashtable.h"
 #include "zset.h"
 #include "list.h"
+#include "heap.h"
 using namespace std;
 
 #define MAX_CONN 16
@@ -49,6 +50,8 @@ struct Entry
     HNode node;
     string key;
     const uint32_t type = T_INIT;
+    // Used for TTL related heap actions.
+    size_t heap_idx = -1;
     union {
         string val;
         ZSet zset;
@@ -133,6 +136,9 @@ struct Conn
 // Conn for every client. Index is the fd
 static vector<struct Conn*> fd2Conn;
 
+// Heap to store TTL for each entry
+vector<HeapItem> heap;
+
 /* All conns sorted by last activity. Timeout is same for every conn so the conn with the latest
     activity always has the farthest deadline. On accept and on every poll event the conn is detached
     from its old position and pushed to the back (insert before head). List stays sorted without any comparison.
@@ -161,8 +167,13 @@ static Entry *entry_new(uint32_t type) {
     return NULL;
 }
 
+static void entry_set_ttl(Entry *ent, int64_t ttl_ms);    // Defined below with the TTL code
+
+/* Free an Entry that is already out of kv.db. Takes it off the TTL heap first, else the heap
+    keeps a ref into freed memory. The destructor frees val or the zset*/
 static void entry_del(Entry *ent) {
-    // TODO
+    entry_set_ttl(ent, -1);
+    delete ent;
 }
 
 static void fd_set_nb(int fd) {
@@ -375,6 +386,20 @@ static void out_end_arr(Buffer &buff, size_t pos, uint32_t n)
     assert(buff.data()[pos - 1] == TAG_ARR);
     memcpy(buff.data() + pos, &n, 4);
 }
+
+static void entry_set_ttl(Entry *ent, int64_t ttl_ms) {
+    if (ttl_ms < 0 && ent->heap_idx != (size_t)-1) {
+        // setting a negative TTL means removing the TTL
+        heap_delete(heap, ent->heap_idx);
+        ent->heap_idx = -1;
+    } else if (ttl_ms >= 0) {
+        // add or update the heap data structure
+        uint64_t expire_at = get_monotonic_msec() + (uint64_t)ttl_ms;
+        HeapItem item = {expire_at, &ent->heap_idx};
+        heap_upsert(heap, ent->heap_idx, item);
+    }
+}
+
 static void do_get(const string &key, Buffer &out)
 {
     Entry query;    // lookup key only: stack is enough
@@ -435,7 +460,7 @@ static void do_del(const string &key, Buffer &out)
     HNode *res = hm_delete(&kv.db, &query.node, entry_eq);
     out_int(out, res ? 1 : 0);  // number of keys removed
     if (res) {
-        delete container_of(res, Entry, node);
+        entry_del(container_of(res, Entry, node));
     }
 }
 static bool fetch_keys(HNode* hnode, void *arg)
@@ -615,6 +640,81 @@ static void do_zquery(vector<string> &cmd, Buffer &out)
     }
     out_end_arr(out, ctx, (uint32_t)n);
 }
+// EXPIRE key seconds. 1 if the TTL was set, 0 if the key doesn't exist. Negative seconds removes the TTL
+static void do_expire(vector<string> &cmd, Buffer &out)
+{
+    int64_t ttl = 0;
+    if(!str2int(cmd[2], ttl) || ttl > INT64_MAX / 1000 || ttl < INT64_MIN / 1000)
+    {
+        // time not valid
+        err_msg = "expect int";
+        out_err(out, RES_BAD_ARG);
+        return;
+    }
+    Entry query;    // lookup key only: stack is enough
+    query.key = cmd[1];
+    query.node.hcode = str_hash((const uint8_t *)query.key.data(), query.key.size());
+    HNode *res = hm_lookup(&kv.db, &query.node, entry_eq);
+    if(!res)
+    {
+        // key not found
+        out_int(out, 0);
+        return;
+    }
+    Entry *ent = container_of(res, Entry, node);
+    entry_set_ttl(ent, ttl*1000);
+    out_int(out, 1);
+}
+// TTL key. Seconds left, -1 if the key has no TTL, -2 if the key doesn't exist
+static void do_ttl(const string &key, Buffer &out)
+{
+    Entry query;    // lookup key only: stack is enough
+    query.key = key;
+    query.node.hcode = str_hash((const uint8_t *)key.data(), key.size());
+    HNode *res = hm_lookup(&kv.db, &query.node, entry_eq);
+    if(!res)
+    {
+        // key not found
+        out_int(out, -2);
+        return;
+    }
+    Entry *ent = container_of(res, Entry, node);
+    if(ent->heap_idx == (size_t)-1)
+    {
+        // No TTL
+        out_int(out, -1);
+        return;
+    }
+    // time left for ttl expiry
+    uint64_t expire_at = heap[ent->heap_idx].val;
+    uint64_t now_ms = get_monotonic_msec();
+    // If deletion is due, dont wrap it.
+    uint64_t left_ms = expire_at > now_ms ? expire_at - now_ms : 0;
+    out_int(out, (int64_t)((left_ms + 500) / 1000));    // ms to seconds, rounded to nearest second.
+}
+// PERSIST key. 1 if a TTL was removed, 0 if the key doesn't exist or has no TTL
+static void do_persist(const string &key, Buffer &out)
+{
+    Entry query;    // lookup key only: stack is enough
+    query.key = key;
+    query.node.hcode = str_hash((const uint8_t *)key.data(), key.size());
+    HNode *res = hm_lookup(&kv.db, &query.node, entry_eq);
+    if(!res)
+    {
+        // key not found. Nothing changed, same reply as no TTL
+        out_int(out, 0);
+        return;
+    }
+    Entry *ent = container_of(res, Entry, node);
+    if(ent->heap_idx == (size_t)-1)
+    {
+        // Already persist
+        out_int(out, 0);
+        return;
+    }
+    entry_set_ttl(ent, -1);
+    out_int(out, 1);
+}
 static void process_request(vector<string> &cmds, Buffer &out)
 {
     size_t ncmd = cmds.size();
@@ -649,6 +749,18 @@ static void process_request(vector<string> &cmds, Buffer &out)
     else if(ncmd == 6 && cmds[0] == "zquery")
     {
         do_zquery(cmds, out);
+    }
+    else if(ncmd == 3 && cmds[0] == "expire")
+    {
+        do_expire(cmds, out);
+    }
+    else if(ncmd == 2 && cmds[0] == "ttl")
+    {
+        do_ttl(cmds[1], out);
+    }
+    else if(ncmd == 2 && cmds[0] == "persist")
+    {
+        do_persist(cmds[1], out);
     }
     else 
     {
@@ -782,24 +894,38 @@ static void conn_destroy(struct Conn* conn)
     dlist_detach(&conn->idle_node);
     delete conn;
 }
-// Time left in ms till the front conn expires. Used as poll timeout. -1 if no conns so poll waits forever
+/* Time left in ms till the nearest timer fires. Used as poll timeout. Two kinds of timers:
+    idle conns (front of idle_list is the nearest) and key TTLs (heap root is the nearest).
+    -1 if there are no timers at all so poll waits forever*/
 static int32_t next_timer_ms()
 {
-    if (dlist_empty(&idle_list)) {
-        return -1;
+    uint64_t next_ms = (uint64_t)-1;    // No timer yet
+    // Idle conn timer
+    if (!dlist_empty(&idle_list)) {
+        struct Conn* conn = container_of(idle_list.next, Conn, idle_node);
+        next_ms = conn->last_active_ms + k_idle_timeout_ms;
+    }
+    // Key TTL timer. Keep whichever is sooner
+    if (!heap.empty() && heap[0].val < next_ms) {
+        next_ms = heap[0].val;
+    }
+    if (next_ms == (uint64_t)-1) {
+        return -1;  // No conns and no TTLs
     }
     uint64_t now_ms = get_monotonic_msec();
-    struct Conn* conn = container_of(idle_list.next, Conn, idle_node);
-    uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
     if (next_ms <= now_ms) {
         return 0;   // Already expired. poll returns immediately
     }
-    return (int32_t)(next_ms - now_ms);
+    uint64_t wait_ms = next_ms - now_ms;
+    // poll takes an int. A far TTL would overflow into a negative (= wait forever), so clamp it
+    return wait_ms > INT32_MAX ? INT32_MAX : (int32_t)wait_ms;
 }
-// Close all conns idle for more than k_idle_timeout_ms
+/* Fire every timer that is due: close conns idle for more than k_idle_timeout_ms
+    and delete keys whose TTL has passed*/
 static void process_timers()
 {
     uint64_t now_ms = get_monotonic_msec();
+    // Idle conns. Front of the list expires first
     while (!dlist_empty(&idle_list)) {
         struct Conn* conn = container_of(idle_list.next, Conn, idle_node);
         uint64_t next_ms = conn->last_active_ms + k_idle_timeout_ms;
@@ -808,6 +934,17 @@ static void process_timers()
         }
         fprintf(stderr, "removing idle connection: %d\n", conn->fd);
         conn_destroy(conn);
+    }
+    /* Key TTLs. Heap root expires first. Capped per call so a burst of keys expiring together
+        can't stall the event loop. Leftovers stay due, so next_timer_ms returns 0 and we come back*/
+    const size_t k_max_expire = 2000;
+    size_t nexpired = 0;
+    while (!heap.empty() && heap[0].val <= now_ms && nexpired < k_max_expire) {
+        // ref points at the owner's heap_idx field. Step back from it to the Entry
+        Entry *ent = container_of(heap[0].ref, Entry, heap_idx);
+        HNode *node = hm_delete(&kv.db, &ent->node, entry_eq);
+        entry_del(ent);     // Pops it off the heap, then frees it
+        nexpired++;
     }
 }
 int main()
